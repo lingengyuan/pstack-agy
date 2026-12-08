@@ -1,0 +1,17 @@
+{
+  "name": "pstack",
+  "displayName": "pstack",
+  "version": "0.15.51",
+  "description": "if you want to go fast, go deep first. pstack helps you write less, but higher quality code. rigorous agent workflows you can parallelize with confidence.",
+  "logo": "assets/logo.png",
+  "author": {
+    "name": "Lauren Tan (Antigravity port by lingengyuan)"
+  },
+  "homepage": "https://github.com/lingengyuan/pstack-agy",
+  "repository": "https://github.com/lingengyuan/pstack-agy",
+  "suggestedPrompts": [
+    "/poteto-mode Investigate this codebase and plan the smallest clean fix",
+    "/interrogate Review my current branch diff and prove any bugs you find",
+    "/unslop Tighten this technical doc and cut AI prose patterns"
+  ]
+}

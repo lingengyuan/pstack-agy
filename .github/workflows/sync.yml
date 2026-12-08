@@ -1,0 +1,104 @@
+name: Sync upstream pstack
+
+on:
+  schedule:
+    # Daily at 02:30 UTC (10:30 Asia/Shanghai)
+    - cron: "30 2 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Force rebuild even if upstream pstack SHA is unchanged"
+        required: false
+        default: false
+        type: boolean
+  push:
+    branches:
+      - main
+    paths:
+      - "adapter/**"
+      - "scripts/build.mjs"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-pstack
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Check upstream cursor/plugins pstack commit
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          LATEST_SHA=$(curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://api.github.com/repos/cursor/plugins/commits?path=pstack&per_page=1" \
+            | node -e 'const data = JSON.parse(require("node:fs").readFileSync(0, "utf8")); if (!Array.isArray(data) || !data[0]?.sha) process.exit(1); console.log(data[0].sha);')
+
+          CURRENT_SHA=""
+          if [ -f .upstream-sha ]; then
+            CURRENT_SHA=$(tr -d '[:space:]' < .upstream-sha)
+          fi
+
+          echo "latest_sha=${LATEST_SHA}" >> "$GITHUB_OUTPUT"
+          echo "current_sha=${CURRENT_SHA}" >> "$GITHUB_OUTPUT"
+
+          SHOULD_BUILD="false"
+          if [ "${LATEST_SHA}" != "${CURRENT_SHA}" ]; then
+            SHOULD_BUILD="true"
+          elif [ "${{ github.event_name }}" = "push" ]; then
+            SHOULD_BUILD="true"
+          elif [ "${{ inputs.force }}" = "true" ]; then
+            SHOULD_BUILD="true"
+          fi
+          echo "should_build=${SHOULD_BUILD}" >> "$GITHUB_OUTPUT"
+          echo "Upstream pstack SHA: ${LATEST_SHA} (recorded: ${CURRENT_SHA:-none}, should_build=${SHOULD_BUILD})"
+
+      - name: Sparse-checkout upstream pstack
+        if: steps.upstream.outputs.should_build == 'true'
+        run: |
+          UPSTREAM_DIR="${{ runner.temp }}/cursor-plugins"
+          rm -rf "$UPSTREAM_DIR"
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/cursor/plugins.git "$UPSTREAM_DIR"
+          git -C "$UPSTREAM_DIR" sparse-checkout set pstack
+
+      - name: Build and validate Antigravity plugin
+        if: steps.upstream.outputs.should_build == 'true'
+        run: |
+          node scripts/build.mjs \
+            --upstream "${{ runner.temp }}/cursor-plugins/pstack" \
+            --write-sha "${{ steps.upstream.outputs.latest_sha }}"
+          node scripts/build.mjs \
+            --upstream "${{ runner.temp }}/cursor-plugins/pstack" \
+            --check
+
+      - name: Commit and push updated plugin
+        if: steps.upstream.outputs.should_build == 'true'
+        run: |
+          if [ -z "$(git status --porcelain plugin .upstream-sha)" ]; then
+            echo "No changes to commit."
+            exit 0
+          fi
+
+          VERSION=$(node -e 'console.log(JSON.parse(require("node:fs").readFileSync("plugin/plugin.json", "utf8")).version)')
+          SHORT_SHA="${{ steps.upstream.outputs.latest_sha }}"
+          SHORT_SHA="${SHORT_SHA:0:7}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add plugin .upstream-sha
+          git commit -m "chore(sync): update pstack to v${VERSION} (${SHORT_SHA})"
+          git push origin HEAD:main
