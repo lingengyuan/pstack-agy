@@ -20,10 +20,16 @@ on:
 
 permissions:
   contents: write
+  pull-requests: write
+  issues: write
 
 concurrency:
   group: sync-pstack
   cancel-in-progress: false
+
+env:
+  SYNC_BRANCH: sync/upstream-pstack
+  FAILURE_LABEL: sync-failure
 
 jobs:
   sync:
@@ -76,29 +82,169 @@ jobs:
           git -C "$UPSTREAM_DIR" sparse-checkout set pstack
 
       - name: Build and validate Antigravity plugin
+        id: build
         if: steps.upstream.outputs.should_build == 'true'
         run: |
-          node scripts/build.mjs \
-            --upstream "${{ runner.temp }}/cursor-plugins/pstack" \
-            --write-sha "${{ steps.upstream.outputs.latest_sha }}"
-          node scripts/build.mjs \
-            --upstream "${{ runner.temp }}/cursor-plugins/pstack" \
-            --check
+          LOG_FILE="${{ runner.temp }}/build.log"
+          set +e
+          {
+            node scripts/build.mjs \
+              --upstream "${{ runner.temp }}/cursor-plugins/pstack" \
+              --write-sha "${{ steps.upstream.outputs.latest_sha }}" && \
+            node scripts/build.mjs \
+              --upstream "${{ runner.temp }}/cursor-plugins/pstack" \
+              --check
+          } >"$LOG_FILE" 2>&1
+          STATUS=$?
+          set -e
+          cat "$LOG_FILE"
+          echo "status=${STATUS}" >> "$GITHUB_OUTPUT"
+          echo "log_file=${LOG_FILE}" >> "$GITHUB_OUTPUT"
 
-      - name: Commit and push updated plugin
-        if: steps.upstream.outputs.should_build == 'true'
+      - name: Report build failure as GitHub Issue
+        if: steps.upstream.outputs.should_build == 'true' && steps.build.outputs.status != '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          LATEST_SHA="${{ steps.upstream.outputs.latest_sha }}"
+          SHORT_SHA="${LATEST_SHA:0:7}"
+          RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          LOG_CONTENT=$(tail -n 120 "${{ steps.build.outputs.log_file }}")
+
+          gh label create "${FAILURE_LABEL}" \
+            --description "Automated upstream pstack sync failure" \
+            --color "d73a4a" 2>/dev/null || true
+
+          BODY_FILE="${{ runner.temp }}/issue-body.md"
+          cat >"$BODY_FILE" <<EOF
+          Automated sync of upstream \`cursor/plugins/pstack\` failed validation and did **not** open a PR.
+
+          - **Upstream commit:** [\`${SHORT_SHA}\`](https://github.com/cursor/plugins/commit/${LATEST_SHA})
+          - **Workflow run:** ${RUN_URL}
+
+          Usually this means upstream added a new Cursor-specific term or structure that needs a row in \`adapter/antigravity.md\` or an update in \`scripts/build.mjs\`.
+
+          ### Build output
+          \`\`\`text
+          ${LOG_CONTENT}
+          \`\`\`
+          EOF
+
+          TITLE="fix(sync): upstream pstack sync failed at ${SHORT_SHA}"
+          EXISTING=$(gh issue list --label "${FAILURE_LABEL}" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$EXISTING" ]; then
+            gh issue edit "$EXISTING" --title "$TITLE" --body-file "$BODY_FILE"
+            echo "Updated existing failure issue #${EXISTING}"
+          else
+            gh issue create --title "$TITLE" --label "${FAILURE_LABEL}" --body-file "$BODY_FILE"
+          fi
+          exit 1
+
+      - name: Open or update sync Pull Request
+        if: steps.upstream.outputs.should_build == 'true' && steps.build.outputs.status == '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           if [ -z "$(git status --porcelain plugin .upstream-sha)" ]; then
-            echo "No changes to commit."
+            echo "No changes to plugin/ or .upstream-sha. Skipping PR."
             exit 0
           fi
 
+          LATEST_SHA="${{ steps.upstream.outputs.latest_sha }}"
+          CURRENT_SHA="${{ steps.upstream.outputs.current_sha }}"
+          SHORT_LATEST="${LATEST_SHA:0:7}"
+          SHORT_CURRENT="${CURRENT_SHA:0:7}"
           VERSION=$(node -e 'console.log(JSON.parse(require("node:fs").readFileSync("plugin/plugin.json", "utf8")).version)')
-          SHORT_SHA="${{ steps.upstream.outputs.latest_sha }}"
-          SHORT_SHA="${SHORT_SHA:0:7}"
 
+          # Commit generated output on dedicated sync branch
+          BASE_SHA=$(git rev-parse HEAD)
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "${SYNC_BRANCH}"
           git add plugin .upstream-sha
-          git commit -m "chore(sync): update pstack to v${VERSION} (${SHORT_SHA})"
-          git push origin HEAD:main
+          COMMIT_MSG="chore(sync): update pstack to v${VERSION} (${SHORT_LATEST})"
+          git commit -m "${COMMIT_MSG}"
+
+          # Skip push/edit if the remote sync branch already has the exact same tree
+          if git ls-remote --exit-code --heads origin "${SYNC_BRANCH}" >/dev/null 2>&1; then
+            git fetch origin "${SYNC_BRANCH}" --depth=1
+            if git diff --quiet "origin/${SYNC_BRANCH}" HEAD -- plugin .upstream-sha; then
+              echo "Remote ${SYNC_BRANCH} already matches the latest build. Skipping push."
+              exit 0
+            fi
+          fi
+
+          git push --force origin "HEAD:${SYNC_BRANCH}"
+
+          # Gather upstream commits touching pstack/ since CURRENT_SHA
+          COMMITS_MD=""
+          if [ -n "${CURRENT_SHA}" ] && [ "${CURRENT_SHA}" != "${LATEST_SHA}" ]; then
+            COMMITS_MD=$(curl -fsSL \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              "https://api.github.com/repos/cursor/plugins/commits?path=pstack&per_page=30" \
+              | CURRENT_SHA="${CURRENT_SHA}" node -e '
+                const d = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+                const stop = process.env.CURRENT_SHA;
+                const lines = [];
+                for (const c of Array.isArray(d) ? d : []) {
+                  if (c.sha === stop) break;
+                  const sha = c.sha.slice(0, 7);
+                  const msg = (c.commit?.message || "").split("\n")[0];
+                  lines.push(`- [\`${sha}\`](${c.html_url}) ${msg}`);
+                }
+                console.log(lines.join("\n"));
+              ' 2>/dev/null || true)
+          fi
+          if [ -z "${COMMITS_MD}" ]; then
+            COMMITS_MD="- Upstream head: [\`${SHORT_LATEST}\`](https://github.com/cursor/plugins/commit/${LATEST_SHA})"
+          fi
+
+          DIFF_STAT=$(git diff --stat "${BASE_SHA}..HEAD" -- plugin | tail -n 30)
+
+          COMPARE_LINE=""
+          if [ -n "${CURRENT_SHA}" ] && [ "${CURRENT_SHA}" != "${LATEST_SHA}" ]; then
+            COMPARE_LINE="- **Upstream diff:** [\`${SHORT_CURRENT}...${SHORT_LATEST}\`](https://github.com/cursor/plugins/compare/${CURRENT_SHA}...${LATEST_SHA})"
+          else
+            COMPARE_LINE="- **Upstream commit:** [\`${SHORT_LATEST}\`](https://github.com/cursor/plugins/commit/${LATEST_SHA})"
+          fi
+
+          PR_BODY="${{ runner.temp }}/pr-body.md"
+          cat >"$PR_BODY" <<EOF
+          Automated Antigravity port update from [\`cursor/plugins/pstack\`](https://github.com/cursor/plugins/tree/main/pstack).
+
+          - **Version:** \`v${VERSION}\`
+          ${COMPARE_LINE}
+
+          ### Upstream commits
+          ${COMMITS_MD}
+
+          ### Generated \`plugin/\` diff summary
+          \`\`\`text
+          ${DIFF_STAT}
+          \`\`\`
+
+          ### After merging
+          Pull/refresh the plugin locally (or trigger your Magpie sync):
+          \`\`\`bash
+          agy plugin install https://github.com/lingengyuan/pstack-agy/tree/main/plugin
+          \`\`\`
+          EOF
+
+          EXISTING_PR=$(gh pr list --head "${SYNC_BRANCH}" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$EXISTING_PR" ]; then
+            gh pr edit "$EXISTING_PR" --title "${COMMIT_MSG}" --body-file "$PR_BODY"
+            echo "Updated existing PR #${EXISTING_PR}"
+          else
+            gh pr create \
+              --base main \
+              --head "${SYNC_BRANCH}" \
+              --title "${COMMIT_MSG}" \
+              --body-file "$PR_BODY"
+          fi
+
+          # Auto-close any open failure issue once sync succeeds again
+          OPEN_FAIL=$(gh issue list --label "${FAILURE_LABEL}" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$OPEN_FAIL" ]; then
+            gh issue close "$OPEN_FAIL" --comment "Resolved: upstream sync succeeded at \`${SHORT_LATEST}\`."
+          fi

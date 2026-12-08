@@ -2,7 +2,7 @@
 
 Automated [Antigravity (AGY)](https://antigravity.google) port of [cursor/plugins/pstack](https://github.com/cursor/plugins/tree/main/pstack) (by Lauren Tan / poteto), usable across both **Antigravity Desktop** and **Antigravity CLI (`agy`)**.
 
-Upstream changes in `cursor/plugins/pstack` are synced daily via GitHub Actions into [`plugin/`](./plugin), with zero manual edits to upstream skill files.
+Upstream changes in `cursor/plugins/pstack` are checked daily via GitHub Actions. Whenever upstream updates, the workflow rebuilds [`plugin/`](./plugin) and opens (or updates) a **Pull Request** on `sync/upstream-pstack` with the upstream commit list and diff summary so you get notified and can review before merging. If validation fails (for example, upstream introduces a new Cursor-only concept), it opens a **`sync-failure` Issue** instead.
 
 ## What's Inside `plugin/`
 
@@ -55,7 +55,7 @@ Whenever GitHub Actions syncs a new upstream commit to `main`, reinstall or re-s
 ## Repository Layout
 
 ```text
-├── .github/workflows/sync.yml   # Daily upstream check + rebuild + push
+├── .github/workflows/sync.yml   # Daily upstream check + rebuild + PR / failure Issue
 ├── .upstream-sha                # Last synced cursor/plugins commit SHA for pstack/
 ├── adapter/
 │   ├── antigravity.md           # Cursor -> Antigravity mapping table (source of truth)
